@@ -1,254 +1,364 @@
+from datetime import datetime, timedelta
+
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import matplotlib.pyplot as plt
-import yfinance as yf
-from keras.models import load_model
-import streamlit as st
-from datetime import datetime, timedelta
 import requests
+import streamlit as st
+import yfinance as yf
+from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.metrics import mean_absolute_error, mean_squared_error
+
+LOOKBACK_WINDOW = 50
+TRAIN_RATIO = 0.80
+MIN_DATA_POINTS = 125
+FUTURE_DAYS = 30
+LAG_DAYS = (1, 2, 3, 5, 10, 20)
+MA_WINDOWS = (5, 10, 20, 50)
 
 
-model = load_model('Stock Preictions Model.keras')
+def build_features_from_closes(closes: np.ndarray) -> np.ndarray:
+    """Build lag-return, moving-average-ratio, and volatility features from a 1D close array."""
+    s = pd.Series(closes, dtype=float)
+    ret_1 = s.pct_change()
 
-st.header('Stock Market Predictor')
+    cols = {}
+    for lag in LAG_DAYS:
+        cols[f"ret_{lag}"] = s.pct_change(lag)
+    for w in MA_WINDOWS:
+        ma = s.rolling(w).mean()
+        cols[f"ma_ratio_{w}"] = (s / ma) - 1.0
+    cols["vol_10"] = ret_1.rolling(10).std()
+    cols["vol_20"] = ret_1.rolling(20).std()
+
+    return pd.DataFrame(cols).to_numpy(dtype=float)
+
+
+@st.cache_resource
+def train_stock_model(symbol: str, train_closes: tuple[float, ...]):
+    """Train a fast gradient-boosted model on the searched stock's own training returns."""
+    closes = np.asarray(train_closes, dtype=float)
+    features = build_features_from_closes(closes)
+    next_returns = pd.Series(closes).pct_change().shift(-1).to_numpy(dtype=float)
+
+    valid_mask = ~np.isnan(features).any(axis=1) & ~np.isnan(next_returns)
+    x_train = features[valid_mask]
+    y_train = next_returns[valid_mask]
+
+    model = HistGradientBoostingRegressor(
+        max_iter=200,
+        learning_rate=0.05,
+        max_depth=4,
+        min_samples_leaf=20,
+        random_state=42,
+    )
+    model.fit(x_train, y_train)
+    return model
+
 
 @st.cache_data(ttl=300)
-def search_yahoo_finance(query):
-    """Search Yahoo Finance for stock symbols and company names"""
+def search_yahoo_finance(query: str):
+    """Search Yahoo Finance for stock symbols and company names."""
     if not query or len(query) < 1:
         return []
-    
+
     try:
-        # Yahoo Finance autocomplete API
         url = "https://query2.finance.yahoo.com/v1/finance/search"
         params = {
-            'q': query,
-            'quotesCount': 10,
-            'newsCount': 0,
-            'enableFuzzyQuery': False,
-            'quotesQueryId': 'tss_match_phrase_query'
+            "q": query,
+            "quotesCount": 10,
+            "newsCount": 0,
+            "enableFuzzyQuery": True,
+            "quotesQueryId": "tss_match_phrase_query",
         }
-        headers = {'User-Agent': 'Mozilla/5.0'}
-        
+        headers = {"User-Agent": "Mozilla/5.0"}
+
         response = requests.get(url, params=params, headers=headers, timeout=5)
-        
-        if response.status_code == 200:
-            data = response.json()
-            results = []
-            
-            if 'quotes' in data:
-                for quote in data['quotes']:
-                    symbol = quote.get('symbol', '')
-                    name = quote.get('longname') or quote.get('shortname', '')
-                    exchange = quote.get('exchDisp', '')
-                    quote_type = quote.get('quoteType', '')
-                    
-                    # Filter for stocks and ETFs
-                    if quote_type in ['EQUITY', 'ETF', 'MUTUALFUND']:
-                        display_text = f"{name} ({symbol})"
-                        if exchange:
-                            display_text += f" - {exchange}"
-                        results.append({
-                            'display': display_text,
-                            'symbol': symbol,
-                            'name': name
-                        })
-            
-            return results
+        response.raise_for_status()
+        data = response.json()
+        results = []
+
+        for quote in data.get("quotes", []):
+            symbol = quote.get("symbol", "")
+            name = quote.get("longname") or quote.get("shortname", "")
+            exchange = quote.get("exchDisp", "")
+            quote_type = quote.get("quoteType", "")
+
+            if quote_type in ["EQUITY", "ETF", "MUTUALFUND"]:
+                display_text = f"{name} ({symbol})"
+                if exchange:
+                    display_text += f" - {exchange}"
+                results.append(
+                    {
+                        "display": display_text,
+                        "symbol": symbol,
+                        "name": name,
+                    }
+                )
+
+        return results
     except Exception as e:
-        st.error(f"Search error: {str(e)}")
+        st.error(f"Search error: {e}")
         return []
-    
-    return []
+
+
+@st.cache_data(ttl=300)
+def fetch_stock_data(symbol: str) -> pd.DataFrame:
+    """Fetch up to the most recent 10 years of daily stock data in a single request."""
+    ticker = yf.Ticker(symbol)
+    hist = ticker.history(period="max", auto_adjust=True)
+
+    if hist.empty:
+        return hist
+
+    if isinstance(hist.columns, pd.MultiIndex):
+        hist.columns = hist.columns.get_level_values(0)
+
+    hist.index = pd.to_datetime(hist.index).tz_localize(None)
+    hist = hist.dropna(subset=["Close"]).sort_index()
+
+    if hist.empty:
+        return hist
+
+    earliest_date = hist.index.min().date()
+    current_date = datetime.now().date()
+    ten_years_ago = current_date - timedelta(days=365 * 10)
+    start_date = max(earliest_date, ten_years_ago)
+
+    return hist.loc[hist.index.date >= start_date].copy()
+
+
+st.header("Stock Market Predictor")
 
 # Search Interface
-st.subheader('🔍 Search Stock')
+st.subheader("🔍 Search Stock")
 
-col1, col2 = st.columns([3, 1])
+if "selected_symbol" not in st.session_state:
+    st.session_state.selected_symbol = ""
 
-with col1:
-    search_query = st.text_input(
-        'Type company name or symbol',
-        '',
-        placeholder='e.g., Apple, Tesla, Microsoft, HDFC Bank...',
-        label_visibility='collapsed'
-    )
+quick_picks = ["AAPL", "MSFT", "GOOGL", "TSLA", "HDFCBANK.NS", "RELIANCE.NS"]
+st.caption("Quick picks:")
+pick_cols = st.columns(len(quick_picks))
+for col, ticker_symbol in zip(pick_cols, quick_picks):
+    if col.button(ticker_symbol, use_container_width=True, key=f"pick_{ticker_symbol}"):
+        st.session_state.selected_symbol = ticker_symbol
 
-with col2:
-    search_button = st.button('🔎 Search', use_container_width=True)
+search_query = st.text_input(
+    "Search by company name or ticker symbol",
+    value=st.session_state.selected_symbol,
+    placeholder="e.g., Apple, Tesla, Microsoft, HDFCBANK.NS...",
+).strip()
 
-# Initialize stock variable
+if search_query != st.session_state.selected_symbol:
+    st.session_state.selected_symbol = search_query
+
 stock = None
 
-# Perform search when button clicked or query entered
-if search_query and (search_button or search_query):
-    with st.spinner('Searching Yahoo Finance...'):
+if search_query:
+    with st.spinner("Searching Yahoo Finance..."):
         results = search_yahoo_finance(search_query)
-    
-    if results:
-        st.success(f'Found {len(results)} results')
-        
-        # Display results
-        stock_options = [r['display'] for r in results]
-        
-        selected_display = st.selectbox(
-            'Select a stock:',
-            options=stock_options,
-            key='stock_select'
-        )
-        
-        # Get the selected symbol
-        selected_index = stock_options.index(selected_display)
-        stock = results[selected_index]['symbol']
-        
-        st.info(f'✅ Selected: **{selected_display}**')
-        
-    else:
-        st.warning('⚠️ No results found. Try a different search term or enter symbol directly below.')
-        stock = st.text_input('Enter stock symbol manually:', 'AAPL')
-else:
-    # Default stock if no search performed
-    st.info('👆 Search for any stock or enter a symbol below')
-    stock = st.text_input('Or enter stock symbol directly:', 'HDFCBANK.NS')
 
-# Proceed only if stock is selected
+    if results:
+        stock_options = [r["display"] for r in results]
+        selected_display = st.selectbox(
+            f"Matching stocks ({len(results)} found):",
+            options=stock_options,
+            key="stock_select",
+        )
+        selected_index = stock_options.index(selected_display)
+        stock = results[selected_index]["symbol"]
+        st.info(f"✅ Selected: **{selected_display}**")
+    else:
+        st.info(f"No autocomplete matches found — trying `{search_query.upper()}` directly.")
+        stock = search_query.upper()
+else:
+    st.info("👆 Search by company name/symbol or click a quick pick above to begin.")
+
 if not stock:
-    st.warning('⚠️ Please select or enter a stock symbol to continue')
+    st.warning("⚠️ Please select or enter a stock symbol to continue")
     st.stop()
 
 st.divider()
 
-ticker = yf.Ticker(stock)
+try:
+    with st.spinner(f"Fetching historical data for {stock}..."):
+        data = fetch_stock_data(stock)
+except Exception as e:
+    st.error(f"Failed to fetch data for `{stock}`: {e}")
+    st.stop()
 
-# Get the earliest available trading date (acts as listing date)
-hist = ticker.history(period="max")
-earliest_date = hist.index.min().date()
+if data.empty:
+    st.error(f"No historical data found for `{stock}`. Please check the symbol and try again.")
+    st.stop()
 
-# Get current date
-current_date = datetime.now().date()
-
-# Calculate 10 years ago from current date
-ten_years_ago = current_date - timedelta(days=365 * 10)
-
-# Choose start date (later of the two: listing date or 10 years ago)
-start_date = max(earliest_date, ten_years_ago)
-
-# Download final data from start_date to current date
-data = yf.download(
-    stock,
-    start=start_date,
-    end=current_date
-)
-
-st.subheader('Stock Data')
+st.subheader("Stock Data")
 st.write(data)
 
-# Check if there's enough data for predictions (minimum 100 days required)
-if len(data) < 100:
-    st.error(f" Insufficient data for predictions. This stock has only {len(data)} days of data, but the model requires at least 100 days of historical data.")
+if len(data) < MIN_DATA_POINTS:
+    st.error(
+        f"Insufficient data for predictions. This stock has only {len(data)} trading days, "
+        f"but at least {MIN_DATA_POINTS} trading days are required."
+    )
     st.info("Please try a different stock symbol with more historical data.")
     st.stop()
 
-data_train = pd.DataFrame(data.Close[0:int(len(data)*0.80)])
-data_test = pd.DataFrame(data.Close[int(len(data)*0.80): len(data)])
+close_prices = data["Close"]
+split_index = int(len(data) * TRAIN_RATIO)
+train_closes = close_prices.iloc[:split_index].to_numpy(dtype=float)
 
-from sklearn.preprocessing import MinMaxScaler
-scaler = MinMaxScaler(feature_range=(0, 1))
-pas_100_days = data_train.tail(100)
-data_test = pd.concat([pas_100_days, data_test], ignore_index=True)
-data_test_scale = scaler.fit_transform(data_test)
+with st.spinner(f"Training model on {stock} historical data..."):
+    model = train_stock_model(stock, tuple(train_closes))
 
+# Moving Average Charts
+ma_50_days = close_prices.rolling(50).mean()
+ma_100_days = close_prices.rolling(100).mean()
+ma_200_days = close_prices.rolling(200).mean()
 
-st.subheader('Price vs MA50')
-ma_50_days = data.Close.rolling(50).mean()
-fig1 = plt.figure(figsize=(14,9))
-plt.plot(ma_50_days, 'r', label='MA 50 Days')
-plt.plot(data.Close, 'g', label='Close Price')
-plt.xlabel('Time')
-plt.ylabel('Price')
-plt.legend()
-plt.show()
+st.subheader("Price vs MA50")
+fig1, ax1 = plt.subplots(figsize=(14, 9))
+ax1.plot(ma_50_days, "r", label="MA 50 Days")
+ax1.plot(close_prices, "g", label="Close Price")
+ax1.set_xlabel("Time")
+ax1.set_ylabel("Price")
+ax1.legend()
 st.pyplot(fig1)
+plt.close(fig1)
 
-st.subheader('Price vs MA50 vs MA100')
-ma_100_days = data.Close.rolling(100).mean()
-fig2 = plt.figure(figsize=(14, 9))
-plt.plot(ma_50_days, 'r', label='MA 50 Days')
-plt.plot(ma_100_days, 'b', label='MA 100 Days')
-plt.plot(data.Close, 'g', label='Close Price')
-plt.xlabel('Time')
-plt.ylabel('Price')
-plt.legend()
-plt.show()
+st.subheader("Price vs MA50 vs MA100")
+fig2, ax2 = plt.subplots(figsize=(14, 9))
+ax2.plot(ma_50_days, "r", label="MA 50 Days")
+ax2.plot(ma_100_days, "b", label="MA 100 Days")
+ax2.plot(close_prices, "g", label="Close Price")
+ax2.set_xlabel("Time")
+ax2.set_ylabel("Price")
+ax2.legend()
 st.pyplot(fig2)
+plt.close(fig2)
 
-st.subheader('Price vs MA100 vs MA200')
-ma_200_days = data.Close.rolling(200).mean()
-fig3 = plt.figure(figsize=(14,9))
-plt.plot(ma_100_days, 'r', label='MA 100 Days')
-plt.plot(ma_200_days, 'b', label='MA 200 Days')
-plt.plot(data.Close, 'g', label='Close Price')
-plt.xlabel('Time')
-plt.ylabel('Price')
-plt.legend()
-plt.show()
+st.subheader("Price vs MA100 vs MA200")
+if len(data) < 200:
+    st.info("Note: MA200 requires at least 200 trading days of history; showing available data only.")
+fig3, ax3 = plt.subplots(figsize=(14, 9))
+ax3.plot(ma_100_days, "r", label="MA 100 Days")
+ax3.plot(ma_200_days, "b", label="MA 200 Days")
+ax3.plot(close_prices, "g", label="Close Price")
+ax3.set_xlabel("Time")
+ax3.set_ylabel("Price")
+ax3.legend()
 st.pyplot(fig3)
+plt.close(fig3)
 
-x=[]
-y=[]
-for i in range(100, data_test_scale.shape[0]):
-    x.append(data_test_scale[i-100:i])
-    y.append(data_test_scale[i,0])
-    
-x,y = np.array(x), np.array(y)
+# Build features across the full series, then evaluate strictly on the test slice
+all_closes = close_prices.to_numpy(dtype=float)
+all_features = build_features_from_closes(all_closes)
 
-predict = model.predict(x)
+# For test day t (split_index <= t < len), features at t-1 predict return from t-1 to t
+x_test = all_features[split_index - 1 : -1]
+prev_day_actual = all_closes[split_index - 1 : -1]
+y_actual = all_closes[split_index:]
 
-# Properly inverse transform to get actual prices
-predict = scaler.inverse_transform(predict)
-y = scaler.inverse_transform(y.reshape(-1, 1))
+pred_returns = model.predict(x_test)
+predict = prev_day_actual * (1.0 + pred_returns)
 
+# Evaluation metrics vs. naive persistence baseline (tomorrow = today)
+rmse = float(np.sqrt(mean_squared_error(y_actual, predict)))
+mae = float(mean_absolute_error(y_actual, predict))
+nonzero_mask = y_actual != 0
+mape = float(np.mean(np.abs((y_actual[nonzero_mask] - predict[nonzero_mask]) / y_actual[nonzero_mask])) * 100)
 
-future_days = 30  
-last_100_days = data_test_scale[-100:]  # Get last 100 days of scaled data
+naive_rmse = float(np.sqrt(mean_squared_error(y_actual, prev_day_actual)))
+naive_mae = float(mean_absolute_error(y_actual, prev_day_actual))
 
+actual_dir = np.sign(y_actual - prev_day_actual)
+pred_dir = np.sign(predict - prev_day_actual)
+dir_accuracy = float(np.mean(actual_dir == pred_dir) * 100)
+
+# Recursive 30-business-day forecast using the stock's own recent window
+rolling_window = list(all_closes[-LOOKBACK_WINDOW:])
 future_predictions = []
-for _ in range(future_days):
-    input_data = last_100_days.reshape(1, 100, 1)
-    next_pred = model.predict(input_data, verbose=0)
-    future_predictions.append(next_pred[0, 0])
-    # Update the last 100 days by removing first and adding predicted value
-    last_100_days = np.append(last_100_days[1:], next_pred[0, 0])
-    last_100_days = last_100_days.reshape(-1, 1)
 
-# Properly inverse transform future predictions to get actual prices
-future_predictions = scaler.inverse_transform(np.array(future_predictions).reshape(-1, 1))
+for _ in range(FUTURE_DAYS):
+    feat = build_features_from_closes(np.asarray(rolling_window, dtype=float))[-1:]
+    next_ret = float(model.predict(feat)[0])
+    next_price = rolling_window[-1] * (1.0 + next_ret)
+    future_predictions.append(next_price)
+    rolling_window.append(next_price)
+    rolling_window = rolling_window[-LOOKBACK_WINDOW:]
 
-st.subheader('Original Price vs Predicted Price')
-# Get the corresponding dates for the test data
-test_dates = data.index[int(len(data)*0.80):]
+future_predictions = np.asarray(future_predictions, dtype=float)
 
-# Generate future dates
+# Plain-English 30-day outlook
+current_price = float(all_closes[-1])
+forecast_end_price = float(future_predictions[-1])
+forecast_pct = ((forecast_end_price - current_price) / current_price) * 100.0
+outlook_word = "Upward" if forecast_pct >= 0 else "Downward"
+
+st.subheader(f"30-Day Outlook for {stock}: {outlook_word} ({forecast_pct:+.2f}%)")
+o1, o2, o3 = st.columns(3)
+o1.metric("Latest Close", f"{current_price:,.2f}")
+o2.metric("30-Day Forecast", f"{forecast_end_price:,.2f}", delta=f"{forecast_pct:+.2f}%")
+o3.metric("Model Trained On", f"{len(train_closes)} days of {stock}")
+
+st.subheader("Test Set Evaluation (vs. Naive Baseline)")
+m1, m2, m3, m4 = st.columns(4)
+m1.metric(
+    "RMSE",
+    f"{rmse:,.2f}",
+    delta=f"{rmse - naive_rmse:+.2f} vs naive",
+    delta_color="inverse",
+    help="Root Mean Squared Error in price units (penalizes large misses; lower is better).",
+)
+m2.metric(
+    "MAE",
+    f"{mae:,.2f}",
+    delta=f"{mae - naive_mae:+.2f} vs naive",
+    delta_color="inverse",
+    help="Mean Absolute Error: average error per day in price units (lower is better).",
+)
+m3.metric(
+    "MAPE",
+    f"{mape:.2f}%",
+    help="Mean Absolute Percentage Error: average % difference from actual price (lower is better).",
+)
+m4.metric(
+    "Directional Accuracy",
+    f"{dir_accuracy:.1f}%",
+    help="How often the model correctly predicted whether the price went up or down.",
+)
+
+st.subheader("Original Price vs Predicted Price (Next 30 Trading Days)")
+test_dates = data.index[split_index:]
 last_date = data.index[-1]
-future_dates = pd.date_range(start=last_date + pd.Timedelta(days=1), periods=future_days, freq='D')
+future_dates = pd.date_range(
+    start=last_date + pd.offsets.BDay(1),
+    periods=FUTURE_DAYS,
+    freq="B",
+)
 
-# Combine predictions
-all_predictions = np.concatenate([predict.flatten(), future_predictions.flatten()])
-all_dates = test_dates.union(future_dates)
-
-fig4 = plt.figure(figsize=(14,9))
-plt.plot(test_dates, y.flatten(), 'g', label='Original Price', linewidth=2)
-plt.plot(all_dates, all_predictions, 'r', label='Predicted Price', linewidth=2)
-plt.axvline(x=last_date, color='gray', linestyle='--', linewidth=1, label='Current Date')
-plt.xlabel('Date', fontsize=12)
-plt.ylabel('Price', fontsize=12)
-plt.title(f'{stock} - Stock Price Prediction', fontsize=14, fontweight='bold')
-plt.legend(fontsize=11)
+fig4, ax4 = plt.subplots(figsize=(14, 9))
+ax4.plot(test_dates, y_actual, "g", label="Actual Price", linewidth=2)
+ax4.plot(test_dates, predict, "r", label="Past Model Fit", linewidth=1.8, alpha=0.85)
+ax4.plot(
+    np.concatenate([[last_date], future_dates]),
+    np.concatenate([[current_price], future_predictions]),
+    color="tab:blue",
+    linestyle="--",
+    linewidth=2.2,
+    label="30-Day Forecast",
+)
+ax4.axvline(x=last_date, color="gray", linestyle="--", linewidth=1, label="Current Date")
+ax4.set_xlabel("Date", fontsize=12)
+ax4.set_ylabel("Price", fontsize=12)
+ax4.set_title(f"{stock} - Stock Price Prediction", fontsize=14, fontweight="bold")
+ax4.legend(fontsize=11)
 plt.xticks(rotation=45)
-plt.grid(True, alpha=0.3)
-# Format y-axis to show prices with comma separators
-ax = plt.gca()
-ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda x, p: f'{x:,.0f}'))
-plt.tight_layout()
-plt.show()
+ax4.grid(True, alpha=0.3)
+ax4.yaxis.set_major_formatter(plt.FuncFormatter(lambda x, p: f"{x:,.0f}"))
+fig4.tight_layout()
 st.pyplot(fig4)
+plt.close(fig4)
+
+st.caption(
+    f"Model trained on-demand using {stock}'s own historical returns (80% train / 20% test). "
+    "Predictions are for educational purposes only and not financial advice."
+)

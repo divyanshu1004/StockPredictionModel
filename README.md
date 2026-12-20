@@ -42,11 +42,11 @@ cd StockPredictionModel
 2. Install required dependencies:
 
 ```bash
-pip install numpy pandas matplotlib yfinance keras tensorflow streamlit scikit-learn
+pip install -r requirements.txt
 ```
 
 3. Ensure the trained model file is present:
-   - `Stock Preictions Model.keras` should be in the project root directory
+   - `stock_prediction_model.keras` should be in the project root directory
 
 ## Usage
 
@@ -91,18 +91,19 @@ jupyter notebook stock_price_predictor.ipynb
 The LSTM model consists of:
 
 - **Input Layer**: 100 timesteps (100 days of historical prices)
-- **LSTM Layer 1**: 50 units with ReLU activation and 20% dropout
-- **LSTM Layer 2**: 60 units with ReLU activation and 30% dropout
-- **LSTM Layer 3**: 80 units with ReLU activation and 40% dropout
-- **LSTM Layer 4**: 120 units with ReLU activation and 50% dropout
+- **LSTM Layer 1**: 50 units with tanh activation and 20% dropout
+- **LSTM Layer 2**: 60 units with tanh activation and 30% dropout
+- **LSTM Layer 3**: 80 units with tanh activation and 40% dropout
+- **LSTM Layer 4**: 120 units with tanh activation and 50% dropout
 - **Output Layer**: Dense layer with 1 unit (predicted price)
 
 The model is trained using:
 
 - **Optimizer**: Adam
 - **Loss Function**: Mean Squared Error
+- **Validation & Regularization**: 10% validation split with EarlyStopping
 - **Training Split**: 80% training, 20% testing
-- **Data Scaling**: MinMaxScaler (0-1 normalization)
+- **Data Scaling**: MinMaxScaler (0-1 normalization, fit on training data only)
 
 ## Project Structure
 
@@ -110,7 +111,7 @@ The model is trained using:
 StockPredictionModel/
 ├── app.py                          # Streamlit web application
 ├── stock_price_predictor.ipynb     # Jupyter notebook for model training
-├── Stock Preictions Model.keras    # Pre-trained LSTM model
+├── stock_prediction_model.keras    # Pre-trained LSTM model
 └── README.md                        # Project documentation
 ```
 
@@ -133,6 +134,7 @@ numpy
 pandas
 matplotlib
 yfinance
+requests
 keras
 tensorflow
 streamlit
@@ -141,7 +143,7 @@ scikit-learn
 
 ## Limitations
 
-- Requires minimum 100 days of historical data for predictions
+- Requires minimum 125 trading days of historical data for predictions
 - Stock market predictions are inherently uncertain and should not be used as sole investment advice
 - Model performance depends on data quality and market volatility
 - Past performance does not guarantee future results
